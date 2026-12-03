@@ -297,6 +297,11 @@ export const api = {
 
   adminListRequests: () => request<AdminVideoRequest[]>("/admin/requests"),
 
+  // Sent periodically by the viewer screen while it's driving the queue;
+  // without it (nobody has /viewer open) the server advances the queue on
+  // its own clock instead (see backend api.RunAutoAdvance).
+  adminViewerHeartbeat: () => request<void>("/admin/viewer-heartbeat", { method: "POST" }),
+
   adminListBans: () => request<BannedIP[]>("/admin/bans"),
 
   // temporary: true bans for 1 hour (auto-lifted); omitted/false bans

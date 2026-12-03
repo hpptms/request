@@ -38,6 +38,10 @@ export interface VideoRequest {
   // YouTube only: position (from the URL's end=) playback stops at instead
   // of running to the video's natural end.
   endSeconds?: number;
+  // Public /api/requests only, while playing: seconds since the server
+  // marked this request playing, so a player that loads it partway through
+  // can start at the same point as everyone else.
+  elapsedSeconds?: number;
   // Set when the requester used the "2分でリクエスト" button — see
   // AppConfig.twoMinuteRequestCapSeconds and ViewerPage's
   // playback-capping effect.

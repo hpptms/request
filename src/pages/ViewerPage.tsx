@@ -38,6 +38,10 @@ import {
 import type { CancelVoteTier, FallbackTrack, PlaylistTrack, VideoRequest } from "../types";
 
 const POLL_INTERVAL_MS = 3000;
+// How often this screen tells the server it's the one driving the queue —
+// well inside the backend's viewerHeartbeatTimeout (20s), after which the
+// server takes over advancing the queue itself.
+const VIEWER_HEARTBEAT_INTERVAL_MS = 5000;
 // How far the YouTube iframe overhangs its box top and bottom, so its
 // title bar / bottom chrome are cropped off (see the player container).
 const YT_CHROME_CROP_PX = 60;
@@ -426,6 +430,18 @@ function AuthenticatedViewerPage({ onSessionExpired }: { onSessionExpired: () =>
     const interval = setInterval(refresh, POLL_INTERVAL_MS);
     return () => clearInterval(interval);
   }, [refresh]);
+
+  // While this screen is playing, it (not the server) advances the queue —
+  // see VIEWER_HEARTBEAT_INTERVAL_MS.
+  useEffect(() => {
+    if (!started) return;
+    const beat = () => {
+      api.adminViewerHeartbeat().catch(() => {});
+    };
+    beat();
+    const interval = setInterval(beat, VIEWER_HEARTBEAT_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, [started]);
 
   // The admin actions below (play/done/finish) silently swallow failures so
   // a transient network blip doesn't interrupt playback — but that also

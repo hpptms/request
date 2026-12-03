@@ -63,6 +63,12 @@ const AUTOPLAY_CHECK_DELAY_MS = 2000;
 const NICONICO_ORIGIN = "https://embed.nicovideo.jp";
 const NICONICO_PLAYER_ID = "recest-viewer";
 const NICONICO_COMMAND_RETRY_DELAYS_MS = [300, 1000, 2000];
+// A request that's already been playing (on the server's clock) longer
+// than this when it loads here — e.g. the visitor just opened the page — is
+// started at that same point instead of from the beginning, so everyone
+// watches in sync. Below it, the gap is just poll/load latency on a video
+// that only just started, and starting from the top is better.
+const JOIN_IN_PROGRESS_MIN_SECONDS = 5;
 
 // The public request board's own video screen: shows the same title/duration
 // card, new-request toast and like/bad badges as the admin ViewerPage
@@ -177,6 +183,10 @@ export function RequestSidePlayer({
   const ytVideoId = nowPlayingPlatform === "youtube" ? (nowPlaying?.videoId ?? null) : null;
   const ytStartSeconds = nowPlaying?.startSeconds;
   const ytEndSeconds = nowPlaying?.endSeconds;
+  // Read (not depended on) by the load effect below, so each poll's fresh
+  // elapsedSeconds doesn't reload the video.
+  const nowPlayingElapsedRef = useRef<number | undefined>(undefined);
+  nowPlayingElapsedRef.current = nowPlaying?.elapsedSeconds;
 
   // Loads each new YouTube request into the persistent player, then checks
   // AUTOPLAY_CHECK_DELAY_MS later whether it actually started — if not, the
@@ -189,7 +199,13 @@ export function RequestSidePlayer({
       setAutoplayBlocked(null);
       return;
     }
-    player.loadVideoById({ videoId: ytVideoId, startSeconds: ytStartSeconds, endSeconds: ytEndSeconds });
+    let startSeconds = ytStartSeconds;
+    const elapsed = nowPlayingElapsedRef.current;
+    if (elapsed !== undefined && elapsed >= JOIN_IN_PROGRESS_MIN_SECONDS) {
+      const joinAt = (ytStartSeconds ?? 0) + elapsed;
+      if (!ytEndSeconds || joinAt < ytEndSeconds) startSeconds = joinAt;
+    }
+    player.loadVideoById({ videoId: ytVideoId, startSeconds, endSeconds: ytEndSeconds });
     const isPlaying = () => {
       const state = player.getPlayerState();
       return state === YT.PlayerState.PLAYING || state === YT.PlayerState.BUFFERING;
