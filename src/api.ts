@@ -22,6 +22,7 @@ import type {
   NowLiveItem,
   PlaylistImportResult,
   PlaylistTrack,
+  FillerNowPlaying,
   PlaylistUpdateResult,
   RecentBadVoter,
   SearchResult,
@@ -170,6 +171,14 @@ export const api = {
   // Admin-curated playlist played, in order, whenever the request queue is
   // empty. Takes priority over getFallbackPlaylist above when non-empty.
   getPlaylist: () => request<PlaylistTrack[]>("/playlist"),
+
+  // What plays while the request queue is empty, decided by the server so
+  // every player stays in sync (see useFillerNowPlaying).
+  getFiller: () => request<{ nowPlaying: FillerNowPlaying | null }>("/filler"),
+  // A player reporting that filler play seq ended (or, failed, couldn't be
+  // played at all) — the server ignores implausibly early reports.
+  reportFillerEnded: (seq: number, failed = false) =>
+    request<{ advanced: boolean }>("/filler/ended", { method: "POST", body: JSON.stringify({ seq, failed }) }),
 
   // GA4 Realtime active users (map points + prefecture totals) (see backend/internal/ga4heatmap) —
   // may have empty points if the backend hasn't refreshed yet, or has no

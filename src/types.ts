@@ -664,3 +664,18 @@ export interface Watchlist {
   keywords: string[];
   strikeLimit: number;
 }
+
+// GET /api/filler: what every player shows while the request queue is
+// empty (backend internal/filler). seq changes with every new track (even
+// a repeat of the same video); positionSeconds is where in the video
+// playback is right now.
+export interface FillerNowPlaying {
+  videoId: string;
+  title: string;
+  channelTitle: string;
+  thumbnailUrl: string;
+  source: "playlist" | "fallback";
+  seq: number;
+  positionSeconds: number;
+  durationSeconds?: number;
+}

@@ -17,6 +17,7 @@ import { trackEvent } from "../lib/analytics";
 import { FALLBACK_VIDEO_IDS, pickRandomFallbackVideoId } from "../lib/fallbackPlaylist";
 import { loadYouTubeIframeApi } from "../lib/loadYouTubeIframeApi";
 import { useBroadcastOverlay } from "../lib/useBroadcastOverlay";
+import { useFillerNowPlaying } from "../lib/useFillerNowPlaying";
 import { usePlayChat } from "../lib/usePlayChat";
 import { useTodayTheme } from "../lib/useTodayTheme";
 import { useFastForwardPacingPopups } from "../lib/useFastForwardPacingPopups";
@@ -35,7 +36,7 @@ import {
   PERIODIC_STATUS_VISIBLE_MS,
   VOTE_STATUS_VISIBLE_MS,
 } from "../lib/playerOverlayTiming";
-import type { CancelVoteTier, FallbackTrack, PlaylistTrack, VideoRequest } from "../types";
+import type { CancelVoteTier, FallbackTrack, FillerNowPlaying, PlaylistTrack, VideoRequest } from "../types";
 
 const POLL_INTERVAL_MS = 3000;
 // How often this screen tells the server it's the one driving the queue —
@@ -238,6 +239,14 @@ function AuthenticatedViewerPage({ onSessionExpired }: { onSessionExpired: () =>
   const [voteStatusVisible, setVoteStatusVisible] = useState(false);
   const [voteStatusContent, setVoteStatusContent] = useState<VoteStatus | null>(null);
   const broadcastState = useBroadcastOverlay();
+  // The server's filler play (see useFillerNowPlaying) — the same track
+  // every public player shows while nothing is requested. Assigned below,
+  // once target is known; read by playFiller/advanceQueue.
+  const serverFillerRef = useRef<FillerNowPlaying | null>(null);
+  const reportFillerEndedRef = useRef<(seq: number, failed?: boolean) => void>(() => {});
+  // seq of the server filler play currently loaded here, null while a
+  // request (or this screen's own local filler) is loaded instead.
+  const loadedFillerSeqRef = useRef<number | null>(null);
   const { lines: commentLines, viewerComments } = usePlayChat(VIEWER_COMMENT_MS);
   const todayThemes = useTodayTheme();
   const playingRequest = requests.find((r) => r.status === "playing") ?? null;
@@ -732,6 +741,29 @@ function AuthenticatedViewerPage({ onSessionExpired }: { onSessionExpired: () =>
   };
 
   const playFiller = () => {
+    // Normally the server decides the filler track (and its position), so
+    // this screen and every public player stay in sync; this screen's own
+    // playlist/fallback picking below only runs when the server can't be
+    // asked (see the server-filler effect).
+    const serverFiller = serverFillerRef.current;
+    if (serverFiller) {
+      isPlaylistActiveRef.current = false;
+      setIsFallbackPlaying(true);
+      loadedVideoIdRef.current = serverFiller.videoId;
+      currentRequestIdRef.current = null;
+      endedHandledRef.current = false;
+      loadedFillerSeqRef.current = serverFiller.seq;
+      setFallbackNowPlayingId(serverFiller.videoId);
+      // A few seconds in is just poll latency on a track that only just
+      // started — start those from the top instead.
+      const startSeconds = serverFiller.positionSeconds >= 5 ? serverFiller.positionSeconds : 0;
+      resetSeekGuard(startSeconds);
+      loadVideo({ videoId: serverFiller.videoId, startSeconds });
+      startNowPlayingIntro(serverFiller.title, serverFiller.channelTitle, serverFiller.videoId, () => playerRef.current?.getDuration() ?? null);
+      return;
+    }
+    loadedFillerSeqRef.current = null;
+
     const pool = playlistPoolRef.current;
     if (pool.length > 0) {
       if (!playlistStartedRef.current) {
@@ -795,7 +827,7 @@ function AuthenticatedViewerPage({ onSessionExpired }: { onSessionExpired: () =>
   //
   // Playlist tracks are never removed once played: the list loops
   // indefinitely until the admin edits it.
-  const advanceQueue = (finishRequest: (id: string) => Promise<unknown>) => {
+  const advanceQueue = (finishRequest: (id: string) => Promise<unknown>, fillerFailed = false) => {
     if (endedHandledRef.current) return;
     endedHandledRef.current = true;
     clearNonYouTubeTimer();
@@ -828,6 +860,13 @@ function AuthenticatedViewerPage({ onSessionExpired }: { onSessionExpired: () =>
           });
       };
       attemptFinish(0);
+      return;
+    }
+
+    // A server filler play: tell the server, then the server-filler effect
+    // loads whatever it moves on to (endedHandledRef stays set till then).
+    if (loadedFillerSeqRef.current !== null) {
+      reportFillerEndedRef.current(loadedFillerSeqRef.current, fillerFailed);
       return;
     }
 
@@ -869,12 +908,20 @@ function AuthenticatedViewerPage({ onSessionExpired }: { onSessionExpired: () =>
   // natural-end path, this bypasses the server's MinPlaybackBeforeFinish
   // floor via doneRequest instead of finishRequest, since it's a deliberate
   // admin action rather than something anyone could trigger.
-  const handleSkip = () => advanceQueue(api.doneRequest);
+  const handleSkip = () => advanceQueue(api.doneRequest, true);
 
   const playing = requests.find((r) => r.status === "playing") ?? null;
   const pendingList = requests.filter((r) => r.status === "pending");
   const nextPending = pendingList[0] ?? null;
   const target = playing ?? nextPending;
+
+  const {
+    filler: serverFiller,
+    failed: serverFillerFailed,
+    reportEnded: reportFillerEnded,
+  } = useFillerNowPlaying(started && !target);
+  serverFillerRef.current = serverFiller;
+  reportFillerEndedRef.current = reportFillerEnded;
 
   // The playback cap (in seconds from startSeconds) currently in force for
   // a real request, or null if it isn't capped — see the cap-checking
@@ -1195,6 +1242,7 @@ function AuthenticatedViewerPage({ onSessionExpired }: { onSessionExpired: () =>
       currentRequestIdRef.current = target.id;
       endedHandledRef.current = false;
       clearNonYouTubeTimer();
+      loadedFillerSeqRef.current = null;
 
       if (target.platform !== "youtube" && target.embedUrl) {
         playerRef.current?.stopVideo();
@@ -1244,11 +1292,23 @@ function AuthenticatedViewerPage({ onSessionExpired }: { onSessionExpired: () =>
     }
 
     setNonYouTubeEmbedUrl(null);
-    if (loadedVideoIdRef.current === null) {
-      playFiller();
-    }
+    // Filler playback itself is started by the server-filler effect below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [started, playerReady, target]);
+
+  // With nothing requested, play the server's filler track — and switch to
+  // each new one as the server moves on (it advances on its own clock, or
+  // on an end report from advanceQueue). Only if the server can't be asked
+  // at all does this screen fall back to picking its own (playFiller).
+  useEffect(() => {
+    if (!started || !playerReady || target || currentRequestIdRef.current) return;
+    if (serverFiller) {
+      if (loadedFillerSeqRef.current !== serverFiller.seq) playFiller();
+      return;
+    }
+    if (serverFillerFailed && loadedVideoIdRef.current === null) playFiller();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [started, playerReady, target, serverFiller, serverFillerFailed]);
 
   const playlistNowPlaying = playlistTracks.find((t) => t.videoId === fallbackNowPlayingId) ?? null;
   const fallbackNowPlaying = fallbackTracks.find((t) => t.videoId === fallbackNowPlayingId) ?? null;

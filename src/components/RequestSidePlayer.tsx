@@ -27,6 +27,7 @@ import {
   VOTE_STATUS_VISIBLE_MS,
 } from "../lib/playerOverlayTiming";
 import { useBroadcastOverlay } from "../lib/useBroadcastOverlay";
+import { useFillerNowPlaying } from "../lib/useFillerNowPlaying";
 import { useTodayTheme } from "../lib/useTodayTheme";
 import { useFastForwardPacingPopups } from "../lib/useFastForwardPacingPopups";
 import type { CancelVoteTier, VideoRequest } from "../types";
@@ -133,6 +134,22 @@ export function RequestSidePlayer({
   const nowPlayingId = nowPlaying?.id ?? null;
   const nowPlayingPlatform = nowPlaying?.platform ?? null;
 
+  // With no request playing, the server's filler track (its admin playlist
+  // or a Top 100 fallback — see useFillerNowPlaying) plays instead, at the
+  // same point as on every other player.
+  const { filler, reportEnded: reportFillerEnded } = useFillerNowPlaying(!nowPlaying);
+  const fillerSeq = filler?.seq ?? null;
+  const fillerVideoId = filler?.videoId ?? null;
+  // Read (not depended on) by the load effect, same as nowPlayingElapsedRef.
+  const fillerRef = useRef(filler);
+  fillerRef.current = filler;
+  // The player's event handlers are bound once, so they reach the current
+  // filler play through this.
+  const onFillerEndRef = useRef<(failed: boolean) => void>(() => {});
+  onFillerEndRef.current = (failed) => {
+    if (fillerSeq !== null) reportFillerEnded(fillerSeq, failed);
+  };
+
   // niconico/vimeo only — YouTube plays in the persistent player below.
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   // One YouTube player for the whole page, reused across requests via
@@ -168,7 +185,9 @@ export function RequestSidePlayer({
             // Playing unmuted (e.g. the visitor pressed YouTube's own play
             // button or unmuted via its controls) clears the prompt.
             if (event.data === YTApi.PlayerState.PLAYING && !event.target.isMuted()) setAutoplayBlocked(null);
+            if (event.data === YTApi.PlayerState.ENDED) onFillerEndRef.current(false);
           },
+          onError: () => onFillerEndRef.current(true),
         },
       });
     });
@@ -180,7 +199,11 @@ export function RequestSidePlayer({
     };
   }, []);
 
-  const ytVideoId = nowPlayingPlatform === "youtube" ? (nowPlaying?.videoId ?? null) : null;
+  const ytVideoId = nowPlaying
+    ? nowPlayingPlatform === "youtube"
+      ? nowPlaying.videoId
+      : null
+    : fillerVideoId;
   const ytStartSeconds = nowPlaying?.startSeconds;
   const ytEndSeconds = nowPlaying?.endSeconds;
   // Read (not depended on) by the load effect below, so each poll's fresh
@@ -194,18 +217,25 @@ export function RequestSidePlayer({
   useEffect(() => {
     const player = ytPlayerRef.current;
     if (!ytReady || !player) return;
-    if (!nowPlayingId || !ytVideoId) {
+    if (!ytVideoId) {
       player.stopVideo();
       setAutoplayBlocked(null);
       return;
     }
-    let startSeconds = ytStartSeconds;
-    const elapsed = nowPlayingElapsedRef.current;
-    if (elapsed !== undefined && elapsed >= JOIN_IN_PROGRESS_MIN_SECONDS) {
-      const joinAt = (ytStartSeconds ?? 0) + elapsed;
-      if (!ytEndSeconds || joinAt < ytEndSeconds) startSeconds = joinAt;
+    if (nowPlayingId) {
+      let startSeconds = ytStartSeconds;
+      const elapsed = nowPlayingElapsedRef.current;
+      if (elapsed !== undefined && elapsed >= JOIN_IN_PROGRESS_MIN_SECONDS) {
+        const joinAt = (ytStartSeconds ?? 0) + elapsed;
+        if (!ytEndSeconds || joinAt < ytEndSeconds) startSeconds = joinAt;
+      }
+      player.loadVideoById({ videoId: ytVideoId, startSeconds, endSeconds: ytEndSeconds });
+    } else {
+      // Filler: join at the server's position (a playlist track resumed
+      // after a request interrupted it can start well past 0, too).
+      const position = fillerRef.current?.positionSeconds ?? 0;
+      player.loadVideoById({ videoId: ytVideoId, startSeconds: position >= JOIN_IN_PROGRESS_MIN_SECONDS ? position : 0 });
     }
-    player.loadVideoById({ videoId: ytVideoId, startSeconds, endSeconds: ytEndSeconds });
     const isPlaying = () => {
       const state = player.getPlayerState();
       return state === YT.PlayerState.PLAYING || state === YT.PlayerState.BUFFERING;
@@ -228,7 +258,7 @@ export function RequestSidePlayer({
     };
     // nowPlayingId (not just ytVideoId) so re-requesting the same video
     // still restarts it.
-  }, [ytReady, nowPlayingId, ytVideoId, ytStartSeconds, ytEndSeconds]);
+  }, [ytReady, nowPlayingId, ytVideoId, ytStartSeconds, ytEndSeconds, fillerSeq]);
 
   const handleUnmuteClick = () => {
     const player = ytPlayerRef.current;
@@ -403,6 +433,19 @@ export function RequestSidePlayer({
     }
   }, [nowPlaying]);
 
+  // Title card for each new filler track, like a request's (no requester).
+  useEffect(() => {
+    const current = fillerRef.current;
+    if (fillerSeq === null || !current) return;
+    if (introHideTimerRef.current !== null) window.clearTimeout(introHideTimerRef.current);
+    setIntroContent({ title: current.title, channelTitle: current.channelTitle, videoId: current.videoId });
+    setIntroVisible(true);
+    introHideTimerRef.current = window.setTimeout(() => {
+      setIntroVisible(false);
+      introHideTimerRef.current = null;
+    }, NOW_PLAYING_INTRO_MS);
+  }, [fillerSeq]);
+
   // Vote-status badge: shown on start (if already non-zero) and again on
   // every increase while the same request keeps playing.
   useEffect(() => {
@@ -537,7 +580,7 @@ export function RequestSidePlayer({
           allowFullScreen
           sx={{ position: "absolute", inset: 0, width: "100%", height: "100%", border: 0 }}
         />
-      ) : !nowPlaying ? (
+      ) : !nowPlaying && !fillerVideoId ? (
         <Box sx={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <Typography sx={{ color: "grey.500" }}>再生中の動画はありません</Typography>
         </Box>
